@@ -1,4 +1,5 @@
 import sqlite3
+import random
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 
@@ -22,7 +23,7 @@ def init_db():
             xp INTEGER DEFAULT 0, messages INTEGER DEFAULT 0,
             voice_seconds INTEGER DEFAULT 0,
             last_xp_at TEXT, last_daily TEXT,
-            streak INTEGER DEFAULT 0, last_streak_day TEXT,
+            streak INTEGER DEFAULT 0,
             PRIMARY KEY (guild_id, user_id)
         );
         CREATE TABLE IF NOT EXISTS warnings (
@@ -38,11 +39,11 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS announcements (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            guild_id INTEGER, message TEXT, sent_at TEXT,
-            recipients INTEGER
+            guild_id INTEGER, message TEXT, sent_at TEXT, recipients INTEGER
         );
         """)
 
+# ---------- USERS ----------
 def ensure_user(guild_id, user_id):
     with db() as c:
         c.execute("INSERT OR IGNORE INTO users (guild_id, user_id) VALUES (?, ?)",
@@ -57,34 +58,25 @@ def add_xp(guild_id, user_id, xp, add_message=False):
     ensure_user(guild_id, user_id)
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
-        c.execute("""UPDATE users SET xp = xp + ?,
-                     messages = messages + ?,
-                     last_xp_at = ?
-                     WHERE guild_id=? AND user_id=?""",
+        c.execute("""UPDATE users SET xp = xp + ?, messages = messages + ?,
+                     last_xp_at = ? WHERE guild_id=? AND user_id=?""",
                   (xp, 1 if add_message else 0, now, guild_id, user_id))
 
-def add_voice_time(user_id, seconds):
+def add_voice_time(guild_id, user_id, seconds):
+    ensure_user(guild_id, user_id)
     with db() as c:
-        c.execute("UPDATE users SET voice_seconds = voice_seconds + ? WHERE user_id=?",
-                  (seconds, user_id))
+        c.execute("""UPDATE users SET voice_seconds = voice_seconds + ?
+                     WHERE guild_id=? AND user_id=?""",
+                  (seconds, guild_id, user_id))
 
-def leaderboard_xp(guild_id, limit=10):
+def leaderboard(guild_id, column, limit=10):
+    assert column in ("xp", "messages", "voice_seconds")
     with db() as c:
-        return c.execute("""SELECT user_id, xp, messages FROM users
-                            WHERE guild_id=? ORDER BY xp DESC LIMIT ?""",
-                         (guild_id, limit)).fetchall()
-
-def leaderboard_messages(guild_id, limit=10):
-    with db() as c:
-        return c.execute("""SELECT user_id, messages, xp FROM users
-                            WHERE guild_id=? ORDER BY messages DESC LIMIT ?""",
-                         (guild_id, limit)).fetchall()
-
-def leaderboard_voice(guild_id, limit=10):
-    with db() as c:
-        return c.execute("""SELECT user_id, voice_seconds FROM users
-                            WHERE guild_id=? ORDER BY voice_seconds DESC LIMIT ?""",
-                         (guild_id, limit)).fetchall()
+        return c.execute(
+            f"SELECT user_id, {column} as value FROM users "
+            f"WHERE guild_id=? ORDER BY {column} DESC LIMIT ?",
+            (guild_id, limit),
+        ).fetchall()
 
 def user_rank(guild_id, user_id):
     with db() as c:
@@ -92,14 +84,11 @@ def user_rank(guild_id, user_id):
                         (guild_id, user_id)).fetchone()
         if not row:
             return None, 0
-        rank = c.execute("""SELECT COUNT(*)+1 FROM users
-                            WHERE guild_id=? AND xp > ?""",
+        rank = c.execute("SELECT COUNT(*)+1 FROM users WHERE guild_id=? AND xp > ?",
                          (guild_id, row["xp"])).fetchone()[0]
         return rank, row["xp"]
 
-def claim_daily(guild_id, user_id):
-    """Returns (ok, reward, streak)."""
-    import random
+def claim_daily(guild_id, user_id, rmin, rmax):
     today = datetime.now(timezone.utc).date()
     row = get_user(guild_id, user_id)
     if row and row["last_daily"]:
@@ -109,19 +98,16 @@ def claim_daily(guild_id, user_id):
         streak = (row["streak"] or 0) + 1 if (today - last).days == 1 else 1
     else:
         streak = 1
-
-    reward = random.randint(
-        int(__import__("os").getenv("DAILY_REWARD_MIN", 50)),
-        int(__import__("os").getenv("DAILY_REWARD_MAX", 250)),
-    )
+    reward = random.randint(rmin, rmax)
     ensure_user(guild_id, user_id)
     with db() as c:
-        c.execute("""UPDATE users SET xp = xp + ?, last_daily=?,
-                     streak=?, last_streak_day=? WHERE guild_id=? AND user_id=?""",
+        c.execute("""UPDATE users SET xp = xp + ?, last_daily=?, streak=?
+                     WHERE guild_id=? AND user_id=?""",
                   (reward, datetime.now(timezone.utc).isoformat(), streak,
-                   today.isoformat(), guild_id, user_id))
+                   guild_id, user_id))
     return True, reward, streak
 
+# ---------- WARNINGS ----------
 def add_warning(guild_id, user_id, mod_id, reason):
     with db() as c:
         c.execute("""INSERT INTO warnings (guild_id, user_id, mod_id, reason, created_at)
@@ -132,8 +118,8 @@ def add_warning(guild_id, user_id, mod_id, reason):
 def get_warnings(guild_id, user_id=None):
     with db() as c:
         if user_id:
-            return c.execute("""SELECT * FROM warnings WHERE guild_id=? AND user_id=?
-                                ORDER BY id DESC""", (guild_id, user_id)).fetchall()
+            return c.execute("SELECT * FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC",
+                             (guild_id, user_id)).fetchall()
         return c.execute("SELECT * FROM warnings WHERE guild_id=? ORDER BY id DESC",
                          (guild_id,)).fetchall()
 
@@ -143,6 +129,7 @@ def clear_warnings(guild_id, user_id):
                         (guild_id, user_id))
         return cur.rowcount
 
+# ---------- CONFIG ----------
 def get_config(guild_id):
     with db() as c:
         row = c.execute("SELECT * FROM config WHERE guild_id=?", (guild_id,)).fetchone()
@@ -160,20 +147,33 @@ def set_config(guild_id, **kwargs):
     with db() as c:
         c.execute(f"UPDATE config SET {cols} WHERE guild_id=?", vals)
 
+# ---------- INACTIVE ----------
 def inactive_users(guild_id, days):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     with db() as c:
-        return c.execute("""SELECT user_id, messages, xp, last_xp_at FROM users
-                            WHERE guild_id=? AND (last_xp_at IS NULL OR last_xp_at < ?)""",
-                         (guild_id, cutoff)).fetchall()
+        return c.execute(
+            """SELECT user_id, messages, xp, last_xp_at FROM users
+               WHERE guild_id=? AND (last_xp_at IS NULL OR last_xp_at < ?)""",
+            (guild_id, cutoff),
+        ).fetchall()
 
 def reset_user(guild_id, user_id):
     with db() as c:
-        c.execute("""UPDATE users SET xp=0, messages=0, voice_seconds=0
+        c.execute("""UPDATE users SET xp=0, messages=0, voice_seconds=0, streak=0
                      WHERE guild_id=? AND user_id=?""", (guild_id, user_id))
 
+# ---------- ANNOUNCEMENTS ----------
 def log_announcement(guild_id, message, recipients):
     with db() as c:
         c.execute("""INSERT INTO announcements (guild_id, message, sent_at, recipients)
                      VALUES (?, ?, ?, ?)""",
                   (guild_id, message, datetime.now(timezone.utc).isoformat(), recipients))
+
+def server_totals(guild_id):
+    with db() as c:
+        row = c.execute("""SELECT COUNT(*) as tracked,
+                           COALESCE(SUM(xp),0) as xp,
+                           COALESCE(SUM(messages),0) as msgs,
+                           COALESCE(SUM(voice_seconds),0) as voice
+                           FROM users WHERE guild_id=?""", (guild_id,)).fetchone()
+    return row
